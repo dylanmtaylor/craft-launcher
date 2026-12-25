@@ -271,6 +271,31 @@ impl FontGrid {
         }
     }
 
+    /// Reuse a successful Settings read without taking the current index out of service
+    /// or scheduling another read. Ignore an older read already running for the grid.
+    pub(crate) fn reconcile_index(&mut self, index: &Arc<Index>) {
+        if self.fixture || !self.initialized {
+            return;
+        }
+        self.index_job = None;
+        if self.index.as_ref().is_some_and(|old| {
+            old.sources() == index.sources()
+                && old.languages() == index.languages()
+                && old.scripts() == index.scripts()
+                && old.families() == index.families()
+        }) {
+            return;
+        }
+        self.set_index(Arc::clone(index));
+    }
+
+    fn set_index(&mut self, index: Arc<Index>) {
+        self.families = load::families(&index);
+        self.index = Some(index);
+        self.installed_generation = None;
+        self.on_families_changed();
+    }
+
     /// Updates the window context woken when background index/catalog workers complete.
     fn set_wake(&self, ctx: Option<&egui::Context>) {
         *self.wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ctx.cloned();
@@ -385,12 +410,7 @@ impl FontGrid {
         };
         self.index_job = None;
         match result {
-            Ok(index) => {
-                self.families = load::families(&index);
-                self.index = Some(Arc::new(index));
-                self.installed_generation = None;
-                self.on_families_changed();
-            }
+            Ok(index) => self.set_index(Arc::new(index)),
             Err(error) => self.message = Some(error),
         }
     }
