@@ -10,7 +10,7 @@ use artcraft_launcher_core::feed::{Feed, FeedAnswer};
 use artcraft_launcher_core::platform::{Arch, Os, Platform, pick_asset};
 use artcraft_launcher_core::protocol::{
     Backend, BackendOptions, CANCELLED, Capabilities, Command, Event, INSTALL_CANCELLED, JobPhase, LatestRelease, NightlyOperation, Origin,
-    PAUSED_BY_CONNECTION, PausedDownload, Source, VersionTrack, WayBack, is_paused,
+    PAUSED_BY_CONNECTION, PausedDownload, Source, VersionTrack, WayBack, is_paused, run_reply_worker,
 };
 use artcraft_launcher_core::release::{Asset, Priority, Release, ReleaseQuery};
 use artcraft_launcher_core::{CraftApp, Installed, PackageKind, version};
@@ -258,6 +258,8 @@ struct Shared {
     /// The catalog last observed/emitted to the UI, so [`Event::CatalogUpdated`] is only sent when
     /// the catalog actually changed.
     catalog: Mutex<CatalogSignature>,
+    /// A command made a newer observation of the host while the background scan ran.
+    mcp_refreshed: AtomicBool,
 }
 
 #[derive(Clone, Copy)]
@@ -776,6 +778,7 @@ impl NativeBackend {
             cached_feed: Mutex::new(None),
             pictures_busy: Mutex::new(std::collections::HashSet::new()),
             catalog: Mutex::new(CatalogSignature::current()),
+            mcp_refreshed: AtomicBool::new(false),
             last_check: Mutex::new(None),
             last_forced: Mutex::new(None),
             reusing_forced: AtomicBool::new(false),
@@ -1018,6 +1021,7 @@ impl NativeBackend {
             if let Ok(_cache) = crate::cache_gate::enter(&paths) {
                 http::clean_downloads(&paths.downloads(), Duration::from_secs(30 * 86_400), Duration::from_secs(7 * 86_400));
             }
+            shared.mcp_refreshed.store(false, Ordering::SeqCst);
             // Each app's revision is read before anything else is: the snapshot and the records
             // are then no older than it, so a job that changes an app after this is always seen.
             let apps: Vec<_> = artcraft_launcher_core::hosted_catalog::apps()
@@ -1027,15 +1031,13 @@ impl NativeBackend {
                 .collect();
             let snapshot = shared.host.snapshot();
             let manifest = shared.manifest.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            let mut detected: HashMap<&'static str, Option<Installed>> = HashMap::with_capacity(apps.len());
+            let mut detected = HashMap::with_capacity(apps.len());
             for (app, revision) in apps {
                 let found = shared.host.detect(app, &manifest, &snapshot);
                 // Asked while the report is held, so no job's report can come between the
                 // question and this answer: one that ends later reports after it.
-                let published =
-                    publish_unless(app, found.clone(), &shared, platform, || overtaken(&shared, app.id, revision, manifest.apps.get(app.id)));
-                let current = if published { found } else { shared.installed.lock().unwrap_or_else(PoisonError::into_inner).get(app.id).cloned() };
-                detected.insert(app.id, current);
+                publish_unless(app, found.clone(), &shared, platform, || overtaken(&shared, app.id, revision, manifest.apps.get(app.id)));
+                detected.insert(app.id, (revision, found));
             }
             // Downloads paused (or cut off by quitting) in an earlier run.
             let mut system = None;
@@ -1045,7 +1047,7 @@ impl NativeBackend {
             // Local MCP state: which installed apps can be exposed + the unified bridge.
             {
                 let _mcp = MCP_WORK.lock().unwrap_or_else(PoisonError::into_inner);
-                shared.emit(mcp_state_with_detected(&shared, &manifest, &snapshot, &detected));
+                shared.emit(mcp_state_for(&mcp_apps_after_scan(&shared, &manifest, &snapshot, &detected)));
             }
             drop(busy);
         });
@@ -3412,18 +3414,16 @@ fn publish_detected(app: &CraftApp, found: Option<Installed>, shared: &Shared, p
 
 /// [`publish_detected`], unless `stale` says the answer is out of date. `stale` is asked holding
 /// `reporting`, the lock every report of an app takes, so the question and the report are one
-/// step: a job that changes the app after the question reports after this. Returns whether `found`
-/// was published (`false` if `stale` rejected it).
-fn publish_unless(app: &CraftApp, found: Option<Installed>, shared: &Shared, platform: Option<Platform>, stale: impl FnOnce() -> bool) -> bool {
+/// step: a job that changes the app after the question reports after this.
+fn publish_unless(app: &CraftApp, found: Option<Installed>, shared: &Shared, platform: Option<Platform>, stale: impl FnOnce() -> bool) {
     let system = (shared.channel == artcraft_launcher_core::nightly::InstallChannel::Stable && found.is_some()).then(|| shared.system_kinds());
     let _reporting = shared.reporting.lock().unwrap_or_else(PoisonError::into_inner);
     if stale() {
-        return false;
+        return;
     }
     shared.store_detected(app.id, found.as_ref());
     let installable = installable_event(app, shared, platform, system.as_ref());
     shared.emit_all(installable.into_iter().chain([Event::Detected { app: app.id.to_string(), installed: found }]));
-    true
 }
 
 /// Tells the UI whether `app` has a paused download waiting, or a finished one to install, and
@@ -4017,9 +4017,12 @@ fn signed_feed_conditional(
     cached: Option<&CachedFeed>,
     get: impl Fn(&str, usize, Option<&str>) -> Result<http::CatalogFetch, FeedError>,
 ) -> Result<SignedFeedOutcome, FeedError> {
-    let etag = cached.and_then(|c| c.etag.as_deref());
+    // Only the canonical catalog has a stable URL. A staging override can
+    // change between runs while sharing the same on-disk cache.
+    let canonical = url == artcraft_launcher_core::hosted_catalog::CATALOG_URL;
+    let etag = cached.filter(|_| canonical).and_then(|c| c.etag.as_deref());
     match get(url, artcraft_launcher_core::hosted_catalog::MAX_CATALOG_BYTES, etag)? {
-        http::CatalogFetch::NotModified => match cached {
+        http::CatalogFetch::NotModified => match cached.filter(|_| etag.is_some()) {
             Some(cached) => Ok(SignedFeedOutcome::NotModified(cached.feed.clone())),
             None => Err(FeedError::failed("server returned HTTP 304 without a cached catalog")),
         },
@@ -4035,7 +4038,7 @@ fn signed_feed_conditional(
             let saved = SignedFeedCache {
                 catalog: String::from_utf8(catalog).map_err(|_| FeedError::failed("catalog is not UTF-8"))?,
                 signature: String::from_utf8(signature).map_err(|_| FeedError::failed("signature is not UTF-8"))?,
-                etag: http::valid_etag(etag.as_deref()),
+                etag: if canonical { http::valid_etag(etag.as_deref()) } else { None },
             };
             Ok(SignedFeedOutcome::Updated(feed, saved))
         }
@@ -4464,9 +4467,9 @@ impl Backend for NativeBackend {
         std::thread::Builder::new()
             .name("extension-catalog".into())
             .spawn(move || {
-                let _ = tx.send(http.extension_catalog(offset));
-                drop(tx);
-                (waker)();
+                run_reply_worker(tx, waker.as_ref(), |tx| {
+                    let _ = tx.send(http.extension_catalog(offset));
+                });
             })
             .map_err(|error| error.to_string())?;
         Ok(rx)
@@ -4477,15 +4480,15 @@ impl Backend for NativeBackend {
         let waker = self.shared.waker.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let fetch = move || {
-            // The covers are an extra: a list that cannot be had or read sends nothing, and the
-            // page shows its listings without them.
-            if let Ok(Some(bytes)) = http.extension_featured()
-                && let Some(featured) = artcraft_launcher_core::extensions::Featured::parse(&bytes)
-            {
-                let _ = tx.send(featured);
-            }
-            drop(tx);
-            (waker)();
+            run_reply_worker(tx, waker.as_ref(), |tx| {
+                // The covers are an extra: a list that cannot be had or read sends nothing, and the
+                // page shows its listings without them.
+                if let Ok(Some(bytes)) = http.extension_featured()
+                    && let Some(featured) = artcraft_launcher_core::extensions::Featured::parse(&bytes)
+                {
+                    let _ = tx.send(featured);
+                }
+            })
         };
         std::thread::Builder::new().name("extension-featured".into()).spawn(fetch).ok()?;
         Some(rx)
@@ -4515,13 +4518,13 @@ impl Backend for NativeBackend {
         crate::screenshots::share_thumbnails(&urls, WORKERS, &tx, |share, tx| {
             let (http, paths, waker) = (self.http.clone(), self.paths.clone(), self.shared.waker.clone());
             let worker = std::thread::Builder::new().name("extension-thumbnails".into()).spawn(move || {
-                // The page that asked may have gone; the pictures are still kept for next time.
-                crate::screenshots::fetch_thumbnails(http.as_ref(), &paths, &share, |url, result| {
-                    let _ = tx.send((url.to_owned(), result));
-                    (waker)();
+                run_reply_worker(tx, waker.as_ref(), |tx| {
+                    // The page that asked may have gone; the pictures are still kept for next time.
+                    crate::screenshots::fetch_thumbnails(http.as_ref(), &paths, &share, |url, result| {
+                        let _ = tx.send((url.to_owned(), result));
+                        (waker)();
+                    });
                 });
-                drop(tx);
-                (waker)();
             });
             if worker.is_err() {
                 spawn_failed = true;
@@ -4877,19 +4880,32 @@ impl Backend for NativeBackend {
     }
 }
 
-/// The AI agents state, reusing the apps already detected from `snapshot` instead of taking a
-/// second OS snapshot and re-detecting every app.
-fn mcp_state_with_detected(
+/// Called under MCP_WORK. A job may have changed an app since its UI report, and a command
+/// may have discovered changes outside the launcher. Never overwrite either with the old scan.
+fn mcp_apps_after_scan(
     shared: &Shared,
     manifest: &Manifest,
     snapshot: &crate::detect::Snapshot,
-    detected: &HashMap<&'static str, Option<Installed>>,
-) -> Event {
-    let entries = crate::agents::installed_apps(|app| detected.get(app.id).cloned().unwrap_or_else(|| shared.host.detect(app, manifest, snapshot)));
-    mcp_state_for(&entries)
+    detected: &HashMap<&'static str, (u64, Option<Installed>)>,
+) -> Vec<crate::agents::AppEntry> {
+    if shared.mcp_refreshed.load(Ordering::SeqCst) {
+        return detected_apps(shared);
+    }
+    // One new OS snapshot for all overtaken apps, none on a quiet startup.
+    let fresh = std::cell::OnceCell::new();
+    crate::agents::installed_apps(|app| {
+        let Some((revision, found)) = detected.get(app.id) else {
+            return shared.host.detect(app, manifest, snapshot);
+        };
+        if !overtaken(shared, app.id, *revision, manifest.apps.get(app.id)) {
+            return found.clone();
+        }
+        let current = shared.manifest.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        shared.host.detect(app, &current, fresh.get_or_init(|| shared.host.snapshot()))
+    })
 }
 
-/// [`mcp_state_with_detected`] for apps already turned into agent entries.
+/// The AI agents state for apps already turned into agent entries.
 fn mcp_state_for(detected: &[crate::agents::AppEntry]) -> Event {
     Event::Mcp { agents: crate::agents::state(detected) }
 }
@@ -4903,6 +4919,7 @@ static MCP_WORK: Mutex<()> = Mutex::new(());
 fn run_mcp(shared: &Shared, cmd: Command) {
     let _guard = MCP_WORK.lock().unwrap_or_else(PoisonError::into_inner);
     let apps = detected_apps(shared);
+    shared.mcp_refreshed.store(true, Ordering::SeqCst);
     let result = match cmd {
         Command::McpSetAgents { enabled } => crate::agents::set_enabled(enabled, &apps),
         // Refused here too, so no other sender of the command can change what the page cannot.
@@ -5461,6 +5478,7 @@ mod tests {
             cached_feed: Mutex::new(None),
             pictures_busy: Mutex::new(std::collections::HashSet::new()),
             catalog: Mutex::new(CatalogSignature::current()),
+            mcp_refreshed: AtomicBool::new(false),
         }
     }
 
@@ -7182,6 +7200,26 @@ prerelease = true
             "Event::Mcp must include the app detected during detect_all: {:?}",
             agents.access.apps
         );
+    }
+
+    #[test]
+    fn mcp_refresh_sees_an_install_that_finished_after_the_ui_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shared = shared();
+        let bin = dir.path().join(APP);
+        std::fs::write(&bin, b"").unwrap();
+        std::fs::write(dir.path().join("photocraft-cli"), b"").unwrap();
+        shared.host =
+            HostDetection::Stub(Arc::new(move |app| (app.id == APP).then(|| copy_of("0.7.0", InstallSource::Launcher, &bin.display().to_string()))));
+        let shared = Arc::new(shared);
+        let manifest = shared.manifest.lock().unwrap().clone();
+        let snapshot = shared.host.snapshot();
+        let detected = HashMap::from([(APP, (shared.job_revision(APP), None))]);
+        let apps = || mcp_apps_after_scan(&shared, &manifest, &snapshot, &detected);
+        assert!(!apps().iter().any(|entry| entry.id == APP));
+        assert!(shared.reserve_job(APP, Arc::new(Stop::default())) == Admission::Reserved);
+        drop(JobGuard { shared: shared.clone(), app_id: APP.into(), completion: None });
+        assert!(apps().iter().any(|entry| entry.id == APP), "a retained absence must not hide a new installation");
     }
 
     #[test]
