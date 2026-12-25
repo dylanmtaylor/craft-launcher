@@ -998,7 +998,6 @@ mod tests {
         assert!(h.query_by_label("v0.1.0").is_some(), "visible release stays rendered after zoom change");
     }
 
-
     /// Handwritten test JPEG header within the screenshot pixel budget (2×2 SOF0).
     fn valid_jpeg() -> Vec<u8> {
         vec![
