@@ -459,3 +459,14 @@ fn waiting_for_font_indexes_does_not_schedule_polling_repaints() {
     assert!(delay > std::time::Duration::from_secs(1), "waiting on font index read polled for repaints: {delay:?}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn retired_preview_loader_releases_unfinished_requests() {
+    let mut grid = FontGrid::default();
+    let key = "library-preview/pending";
+    grid.preview_fonts.ask(key);
+    grid.pending_installed.insert(key.into());
+    assert!(!grid.preview_fonts.may_ask(key, 1));
+    grid.retire_installed_loader();
+    assert!(grid.preview_fonts.may_ask(key, 2));
+}
